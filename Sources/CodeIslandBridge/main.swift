@@ -384,50 +384,73 @@ let assistantMessage: String? = {
     return nil
 }()
 
+/// Walk a JSONL transcript newest-line-first, reading backwards from EOF in
+/// chunks. `body` gets each complete line's raw bytes; return false to stop.
+///
+/// Transcripts get huge (a long-running Claude session hit 1 GB). The old
+/// approach — `String(contentsOfFile:)` + `components(separatedBy: "\n")` —
+/// cost ~5.6 s CPU and ~3.3 GB RSS per bridge on EVERY hook, and parallel
+/// hooks (subagents) stacked those into a machine-wide hang. Everything we
+/// want sits in the last few lines, so this stops at the first match. It gives
+/// up after `maxBytes`: single lines can exceed 1 MB (inline images, big tool
+/// output), so the cap is generous; worst case ~90 ms / ~27 MB.
+func forEachLineReversed(_ path: String, maxBytes: Int = 16 << 20, _ body: (Data) -> Bool) {
+    guard let fh = FileHandle(forReadingAtPath: path) else { return }
+    defer { try? fh.close() }
+    guard var pos = try? fh.seekToEnd() else { return }
+    let chunk: UInt64 = 256 * 1024
+    var carry = Data()   // tail of a line whose start we haven't read yet
+    var scanned = 0
+    while pos > 0 && scanned < maxBytes {
+        let n = min(chunk, pos)
+        pos -= n
+        guard (try? fh.seek(toOffset: pos)) != nil,
+              let d = try? fh.read(upToCount: Int(n)), !d.isEmpty else { return }
+        scanned += d.count
+        var buf = d
+        buf.append(carry)
+        var end = buf.endIndex
+        var i = end
+        while i > buf.startIndex {
+            i -= 1
+            if buf[i] == 0x0A {
+                if i + 1 < end, !body(buf.subdata(in: (i + 1)..<end)) { return }
+                end = i
+            }
+        }
+        carry = buf.subdata(in: buf.startIndex..<end)
+    }
+    // Reached the start of the file: what's left is the first line.
+    if pos == 0, !carry.isEmpty { _ = body(carry) }
+}
+
+/// `forEachLineReversed`, JSON-parsing only lines whose raw bytes contain
+/// `marker` (a quoted value like `"assistant"`, so it matches regardless of
+/// the writer's spacing). Skips parsing the multi-MB tool-output lines.
+func forEachJSONLineReversed(_ path: String, marker: String, _ body: ([String: Any]) -> Bool) {
+    let needle = Data(marker.utf8)
+    forEachLineReversed(path) { line in
+        guard line.range(of: needle) != nil,
+              let json = try? JSONSerialization.jsonObject(with: line) as? [String: Any]
+        else { return true }
+        return body(json)
+    }
+}
+
 /// Walk the Claude Code transcript backwards to find the most recent
 /// assistant line's `message.model`. Used as a fallback because Claude's
 /// hook payload (unlike Codex's) doesn't include the model directly.
 func lastModelFromTranscript(_ path: String) -> String? {
-    guard let data = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-    for line in data.components(separatedBy: "\n").reversed() {
-        guard !line.isEmpty,
-              let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-              json["type"] as? String == "assistant",
+    var result: String?
+    forEachJSONLineReversed(path, marker: "\"assistant\"") { json in
+        guard json["type"] as? String == "assistant",
               let message = json["message"] as? [String: Any],
-              let model = message["model"] as? String,
-              !model.isEmpty
-        else { continue }
-        return model
+              let model = message["model"] as? String, !model.isEmpty
+        else { return true }
+        result = model
+        return false
     }
-    return nil
-}
-
-func lastAssistantFromTranscript(_ path: String) -> String? {
-    guard let data = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-    let lines = data.components(separatedBy: "\n")
-
-    // Walk backwards to find the last assistant message with actual text content
-    for line in lines.reversed() {
-        guard !line.isEmpty,
-              let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-              json["type"] as? String == "assistant",
-              let message = json["message"] as? [String: Any],
-              let content = message["content"] as? [[String: Any]] else { continue }
-
-        // Collect all text blocks from this message (skip tool_use blocks)
-        var texts: [String] = []
-        for c in content {
-            if c["type"] as? String == "text", let text = c["text"] as? String, !text.isEmpty {
-                texts.append(text)
-            }
-        }
-
-        // Only use this message if it has actual text (not just tool_use)
-        if !texts.isEmpty {
-            return String(texts.joined(separator: "\n").prefix(500))
-        }
-    }
-    return nil
+    return result
 }
 
 /// Codex stores a per-session rollout transcript at
@@ -448,15 +471,13 @@ func codexTranscriptPath(sessionId: String?) -> String? {
 /// Walk a Codex rollout transcript backwards to the last assistant message and
 /// return its text, stripping the <proposed_plan> wrapper Codex uses in plan mode.
 func codexAssistantFromTranscript(_ path: String) -> String? {
-    guard let data = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-    for line in data.components(separatedBy: "\n").reversed() {
-        guard !line.isEmpty,
-              let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-              json["type"] as? String == "response_item",
+    var result: String?
+    forEachJSONLineReversed(path, marker: "\"response_item\"") { json in
+        guard json["type"] as? String == "response_item",
               let p = json["payload"] as? [String: Any],
               p["type"] as? String == "message",
               p["role"] as? String == "assistant",
-              let content = p["content"] as? [[String: Any]] else { continue }
+              let content = p["content"] as? [[String: Any]] else { return true }
         var text = ""
         for c in content {
             text += (c["text"] as? String) ?? (c["output_text"] as? String) ?? ""
@@ -464,9 +485,11 @@ func codexAssistantFromTranscript(_ path: String) -> String? {
         text = text.replacingOccurrences(of: "<proposed_plan>", with: "")
                    .replacingOccurrences(of: "</proposed_plan>", with: "")
                    .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty { return String(text.prefix(4000)) }
+        guard !text.isEmpty else { return true }
+        result = String(text.prefix(4000))
+        return false
     }
-    return nil
+    return result
 }
 
 // AntiGravity's hook payloads carry no prompt/reply text — only a transcript
@@ -474,12 +497,10 @@ func codexAssistantFromTranscript(_ path: String) -> String? {
 // (wrapped in <USER_REQUEST>…</USER_REQUEST>) for the prompt, PLANNER_RESPONSE
 // from MODEL with a `content` string for the assistant's reply.
 func agUserRequestFromTranscript(_ path: String) -> String? {
-    guard let data = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-    for line in data.components(separatedBy: "\n").reversed() {
-        guard !line.isEmpty,
-              let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-              json["type"] as? String == "USER_INPUT",
-              var content = json["content"] as? String else { continue }
+    var result: String?
+    forEachJSONLineReversed(path, marker: "\"USER_INPUT\"") { json in
+        guard json["type"] as? String == "USER_INPUT",
+              var content = json["content"] as? String else { return true }
         // Strip the <USER_REQUEST>…</USER_REQUEST> wrapper and any trailing
         // <ADDITIONAL_METADATA>… block AntiGravity appends.
         if let r = content.range(of: "<USER_REQUEST>"),
@@ -487,23 +508,25 @@ func agUserRequestFromTranscript(_ path: String) -> String? {
             content = String(content[r.upperBound..<e.lowerBound])
         }
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { return String(trimmed.prefix(500)) }
+        guard !trimmed.isEmpty else { return true }
+        result = String(trimmed.prefix(500))
+        return false
     }
-    return nil
+    return result
 }
 
 func agAssistantFromTranscript(_ path: String) -> String? {
-    guard let data = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-    for line in data.components(separatedBy: "\n").reversed() {
-        guard !line.isEmpty,
-              let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-              json["type"] as? String == "PLANNER_RESPONSE",
+    var result: String?
+    forEachJSONLineReversed(path, marker: "\"PLANNER_RESPONSE\"") { json in
+        guard json["type"] as? String == "PLANNER_RESPONSE",
               json["source"] as? String == "MODEL",
-              let content = json["content"] as? String else { continue }
+              let content = json["content"] as? String else { return true }
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { return String(trimmed.prefix(500)) }
+        guard !trimmed.isEmpty else { return true }
+        result = String(trimmed.prefix(500))
+        return false
     }
-    return nil
+    return result
 }
 
 // Build the message for Code Island
@@ -551,9 +574,15 @@ if let durationMs = payload["duration_ms"] as? Int { message["duration_ms"] = du
 // Codex emits `model` at the top level. Claude doesn't — we have to
 // dig it out of the transcript file (each assistant line carries
 // `message.model`). Try top-level first, fall back to transcript.
+// The transcript lookup only runs on the turn-boundary events: the app keeps
+// the last model it saw (SessionStore only overwrites when one is present), so
+// re-reading on every Pre/PostToolUse from parallel subagents buys nothing.
+// A mid-session `/model` switch shows up at the next Stop.
+let modelLookupEvents: Set<String> = ["SessionStart", "UserPromptSubmit", "Stop"]
 if let model = payload["model"] as? String, !model.isEmpty {
     message["model"] = model
-} else if let transcriptPath = payload["transcript_path"] as? String,
+} else if modelLookupEvents.contains(hookEvent),
+          let transcriptPath = payload["transcript_path"] as? String,
           let model = lastModelFromTranscript(transcriptPath) {
     message["model"] = model
 }

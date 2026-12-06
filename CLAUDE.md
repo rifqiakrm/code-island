@@ -43,6 +43,8 @@ Each `Session.source` defaults to "claude" if the bridge doesn't stamp it. **The
 4. Bridge sends JSON to Code Island app via Unix socket at `/tmp/code-island.sock`
 5. For PermissionRequest: socket connection stays open, app sends response back, bridge outputs to stdout (translating to the agent's native response shape when it's a strict-approval gate — see below)
 
+**Transcript reads in the bridge must tail-read** (`forEachLineReversed` / `forEachJSONLineReversed` in main.swift). Never `String(contentsOfFile:)` + split a transcript: they reach 1 GB+, and that pattern cost ~5.6 s CPU + 3.3 GB RSS per hook, which hung the machine with parallel subagents (v1.4.11 fix). The Claude model lookup also runs only on `SessionStart`/`UserPromptSubmit`/`Stop`; the app keeps the last model it saw.
+
 **Canonical event guard**: `SessionStore.handleMessage` drops any message whose `hookEvent` isn't in the canonical set (`SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`, `Notification`, `SubagentStart`, `SubagentStop`, `PreCompact`). Every bridge normalizes to these before sending, so a raw camelCase name arriving means a foreign/misconfigured integration sharing the socket — ignore it (this fixed Cursor sessions getting mis-attributed to Claude by a phantom sender).
 
 ## Key Hook Payload Fields

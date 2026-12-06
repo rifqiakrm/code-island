@@ -575,6 +575,9 @@ struct WhatsNewView: View {
     }
 
     private let highlights: [Highlight] = [
+        .init(symbol: "gauge.with.dots.needle.33percent", tint: Color(red: 0.42, green: 0.95, blue: 0.75),
+              title: "Much lighter on long sessions",
+              detail: "The hook bridge now reads only the tail of the transcript — no more CPU/memory spikes when a long-running session's log grows to gigabytes."),
         .init(symbol: "circle.hexagongrid.fill", tint: Color(red: 0.902, green: 0.141, blue: 0.161),
               title: "New theme: Web-Slinger",
               detail: "Midnight and suit red, webbing spun into the corners, and a masked spider that abseils in on a thread — Settings → Appearance."),
