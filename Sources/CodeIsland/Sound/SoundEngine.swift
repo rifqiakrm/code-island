@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Foundation
 
 enum SoundEvent: String, CaseIterable {
@@ -12,9 +13,13 @@ enum SoundEvent: String, CaseIterable {
     case approvalDenied = "approval-denied"
 }
 
+@MainActor
 final class SoundEngine {
     private var audioEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
+    private var configurationChanges: AnyCancellable?
+    private var engineGeneration = 0
+    private var needsNewEngine = false
     private var soundBuffers: [SoundEvent: AVAudioPCMBuffer] = [:]
     private var enabled = true
     private var volume: Float = 0.7
@@ -23,7 +28,6 @@ final class SoundEngine {
     private var assignments: [String: String] = [:]
 
     init() {
-        setupAudioEngine()
         loadSounds()
     }
 
@@ -77,26 +81,53 @@ final class SoundEngine {
 
     // MARK: - Audio Engine
 
-    private func setupAudioEngine() {
-        audioEngine = AVAudioEngine()
-        playerNode = AVAudioPlayerNode()
+    private func playableNode() -> AVAudioPlayerNode? {
+        if let audioEngine, let playerNode, audioEngine.isRunning, !needsNewEngine {
+            return playerNode
+        }
 
-        guard let engine = audioEngine, let player = playerNode else { return }
-        engine.attach(player)
+        engineGeneration += 1
+        configurationChanges = nil
+        playerNode?.stop()
+        audioEngine?.stop()
+        playerNode = nil
+        audioEngine = nil
 
+        let engine = AVAudioEngine()
+        let outputFormat = engine.outputNode.outputFormat(forBus: 0)
+        guard outputFormat.sampleRate > 0, outputFormat.channelCount > 0 else { return nil }
+
+        let player = AVAudioPlayerNode()
         let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
+        engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: format)
 
         do {
             try engine.start()
-            player.volume = volume
         } catch {
             print("[CodeIsland] Audio engine failed to start: \(error)")
+            return nil
         }
+
+        player.volume = volume
+        audioEngine = engine
+        playerNode = player
+        needsNewEngine = false
+        let generation = engineGeneration
+        configurationChanges = NotificationCenter.default
+            .publisher(for: .AVAudioEngineConfigurationChange, object: engine)
+            .sink { @Sendable [weak self] _ in
+                // Return promptly to the audio engine's internal notification queue.
+                Task { @MainActor [weak self] in
+                    guard let self, self.engineGeneration == generation else { return }
+                    self.needsNewEngine = true
+                }
+            }
+        return player
     }
 
     private func playBuffer(_ buffer: AVAudioPCMBuffer) {
-        guard let player = playerNode, audioEngine?.isRunning == true else { return }
+        guard buffer.frameLength > 0, let player = playableNode() else { return }
         player.scheduleBuffer(buffer, completionHandler: nil)
         if !player.isPlaying {
             player.play()
@@ -147,46 +178,46 @@ final class SoundEngine {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
+}
 
-    private func loadAudioFile(_ url: URL) -> AVAudioPCMBuffer? {
-        guard let file = try? AVAudioFile(forReading: url),
-              let srcBuffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
-                                                frameCapacity: AVAudioFrameCount(file.length)) else {
-            return nil
-        }
-        do { try file.read(into: srcBuffer) } catch {
-            print("[CodeIsland] Failed to read audio file \(url.lastPathComponent): \(error)")
-            return nil
-        }
-
-        // Convert to the engine's standard format (mono 44.1kHz) so it plays
-        // through our existing AVAudioPlayerNode connection.
-        guard let targetFormat = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1) else {
-            return srcBuffer
-        }
-        if srcBuffer.format.isEqual(targetFormat) { return srcBuffer }
-
-        guard let converter = AVAudioConverter(from: srcBuffer.format, to: targetFormat) else {
-            return srcBuffer
-        }
-        let ratio = targetFormat.sampleRate / srcBuffer.format.sampleRate
-        let outFrames = AVAudioFrameCount(Double(srcBuffer.frameLength) * ratio + 1024)
-        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else {
-            return srcBuffer
-        }
-        var done = false
-        let inputBlock: AVAudioConverterInputBlock = { _, status in
-            if done { status.pointee = .noDataNow; return nil }
-            done = true
-            status.pointee = .haveData
-            return srcBuffer
-        }
-        var error: NSError?
-        converter.convert(to: outBuffer, error: &error, withInputFrom: inputBlock)
-        if let error {
-            print("[CodeIsland] Audio convert failed: \(error.localizedDescription)")
-            return srcBuffer
-        }
-        return outBuffer
+private func loadAudioFile(_ url: URL) -> AVAudioPCMBuffer? {
+    guard let file = try? AVAudioFile(forReading: url),
+          let srcBuffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
+                                            frameCapacity: AVAudioFrameCount(file.length)) else {
+        return nil
     }
+    do { try file.read(into: srcBuffer) } catch {
+        print("[CodeIsland] Failed to read audio file \(url.lastPathComponent): \(error)")
+        return nil
+    }
+
+    // Convert to the engine's standard format (mono 44.1kHz) so it plays
+    // through our existing AVAudioPlayerNode connection.
+    guard let targetFormat = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1) else {
+        return srcBuffer
+    }
+    if srcBuffer.format.isEqual(targetFormat) { return srcBuffer }
+
+    guard let converter = AVAudioConverter(from: srcBuffer.format, to: targetFormat) else {
+        return srcBuffer
+    }
+    let ratio = targetFormat.sampleRate / srcBuffer.format.sampleRate
+    let outFrames = AVAudioFrameCount(Double(srcBuffer.frameLength) * ratio + 1024)
+    guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else {
+        return srcBuffer
+    }
+    var done = false
+    let inputBlock: AVAudioConverterInputBlock = { _, status in
+        if done { status.pointee = .noDataNow; return nil }
+        done = true
+        status.pointee = .haveData
+        return srcBuffer
+    }
+    var error: NSError?
+    converter.convert(to: outBuffer, error: &error, withInputFrom: inputBlock)
+    if let error {
+        print("[CodeIsland] Audio convert failed: \(error.localizedDescription)")
+        return srcBuffer
+    }
+    return outBuffer
 }
